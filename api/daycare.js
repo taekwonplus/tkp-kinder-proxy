@@ -1,7 +1,7 @@
 const http = require("http");
 const https = require("https");
 
-function fetchXml(targetUrl) {
+function fetchText(targetUrl) {
   const lib = targetUrl.startsWith("https") ? https : http;
   return new Promise((resolve, reject) => {
     const req = lib.get(
@@ -9,7 +9,7 @@ function fetchXml(targetUrl) {
       {
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          "Accept": "application/xml, text/xml, */*",
+          "Accept": "application/xml, text/xml, application/json, */*",
         },
         timeout: 12000,
       },
@@ -29,11 +29,45 @@ function fetchXml(targetUrl) {
   });
 }
 
-function getTag(xmlBlock, tagName) {
-  const re = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, "i");
-  const m = xmlBlock.match(re);
-  if (!m) return "";
-  return m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
+function getTagAny(block, tagNames) {
+  for (const tag of tagNames) {
+    const re = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i");
+    const m = block.match(re);
+    if (m && m[1] !== undefined) {
+      const val = m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
+      if (val !== "") return val;
+    }
+  }
+  return "";
+}
+
+function extractBlocks(xml) {
+  const candidates = ["item", "row", "childcare", "crinfo", "info"];
+  for (const tag of candidates) {
+    const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "gi");
+    const matches = [];
+    let match;
+    while ((match = re.exec(xml)) !== null) {
+      matches.push(match[1]);
+    }
+    if (matches.length > 0) return matches;
+  }
+  return [];
+}
+
+function toInt(v) {
+  const clean = String(v || "0").replace(/[^0-9-]/g, "");
+  const n = parseInt(clean, 10);
+  return isNaN(n) ? 0 : Math.max(0, n);
+}
+
+function parseCoord(latRaw, lngRaw) {
+  const lat = parseFloat(String(latRaw || "").trim());
+  const lng = parseFloat(String(lngRaw || "").trim());
+  if (!isNaN(lat) && !isNaN(lng) && lat > 32 && lat < 40 && lng > 123 && lng < 133) {
+    return { lat, lng };
+  }
+  return { lat: null, lng: null };
 }
 
 module.exports = async function handler(req, res) {
@@ -61,48 +95,64 @@ module.exports = async function handler(req, res) {
   const targetUrl = `http://api.childcare.go.kr/mediate/rest/cpmsapi030/cpmsapi030/request?key=${encodeURIComponent(key)}&arcode=${encodeURIComponent(arcode)}`;
 
   try {
-    const result = await fetchXml(targetUrl);
-    const xml = result.body || "";
+    const result = await fetchText(targetUrl);
+    const raw = (result.body || "").replace(/^\uFEFF/, "").trim();
 
-    const itemMatches = xml.match(/<item>([\s\S]*?)<\/item>/gi) || [];
-    if (!itemMatches.length) {
-      const errMsg = getTag(xml, "resultMsg") || getTag(xml, "errMsg") || "어린이집 공시 데이터가 없거나 인증키 확인이 필요합니다.";
+    if (!raw) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).json({ ok: false, resultMsg: "어린이집 API 빈 응답", list: [] });
+    }
+
+    const blocks = extractBlocks(raw);
+    if (!blocks.length) {
+      const errMsg =
+        getTagAny(raw, ["resultMsg", "errMsg", "message", "msg"]) ||
+        "어린이집 목록 태그를 찾지 못했습니다. 인증키 또는 지역코드를 확인해 주세요.";
       res.setHeader("Cache-Control", "no-store");
       return res.status(200).json({ ok: false, resultMsg: errMsg, list: [] });
     }
 
-    const n = (v) => parseInt(String(v || "0").replace(/[^0-9]/g, ""), 10) || 0;
     const list = [];
+    blocks.forEach((block, idx) => {
+      const name = getTagAny(block, ["crname", "CRNAME", "stname", "facilityName"]);
+      const addr = getTagAny(block, ["craddr", "CRADDR", "addr", "rdnmadr"]);
+      if (!name && !addr) return;
 
-    itemMatches.forEach((block, idx) => {
-      const status = getTag(block, "crstatusname");
+      const status = getTagAny(block, ["crstatusname", "CRSTATUSNAME", "status"]);
       if (status === "폐지") return;
 
-      const cap = n(getTag(block, "crcapat"));
-      const cur = n(getTag(block, "crchcnt"));
-      const c0 = n(getTag(block, "child_cnt_00"));
-      const c1 = n(getTag(block, "child_cnt_01"));
-      const c2 = n(getTag(block, "child_cnt_02"));
-      const c3 = n(getTag(block, "child_cnt_03"));
-      const c4 = n(getTag(block, "child_cnt_04"));
-      const c5 = n(getTag(block, "child_cnt_05"));
-      const cm5 = n(getTag(block, "child_cnt_m5"));
+      const type = getTagAny(block, ["crtypename", "CRTYPENAME", "typename", "crtype"]);
+      const telno = getTagAny(block, ["crtelno", "CRTELNO", "telno"]);
+      const vehicle = getTagAny(block, ["crcargbname", "CRCARGBNAME", "vehicle"]);
+
+      const cap = toInt(getTagAny(block, ["crcapat", "CRCAPAT", "capacity"]));
+      const cur = toInt(getTagAny(block, ["crchcnt", "CRCHCNT", "current"]));
+
+      const c0 = toInt(getTagAny(block, ["child_cnt_00", "CHILD_CNT_00"]));
+      const c1 = toInt(getTagAny(block, ["child_cnt_01", "CHILD_CNT_01"]));
+      const c2 = toInt(getTagAny(block, ["child_cnt_02", "CHILD_CNT_02"]));
+      const c3 = toInt(getTagAny(block, ["child_cnt_03", "CHILD_CNT_03"]));
+      const c4 = toInt(getTagAny(block, ["child_cnt_04", "CHILD_CNT_04"]));
+      const c5 = toInt(getTagAny(block, ["child_cnt_05", "CHILD_CNT_05"]));
+      const cm5 = toInt(getTagAny(block, ["child_cnt_m5", "CHILD_CNT_M5"]));
 
       const infantSum = c0 + c1 + c2;
       const preschoolSum = c3 + c4 + c5 + cm5;
 
-      const latVal = parseFloat(getTag(block, "la"));
-      const lngVal = parseFloat(getTag(block, "lo"));
-      const hasCoord = !isNaN(latVal) && !isNaN(lngVal) && latVal > 32 && latVal < 40 && lngVal > 123 && lngVal < 133;
+      const latRaw = getTagAny(block, ["la", "LA", "lat", "LAT", "y"]);
+      const lngRaw = getTagAny(block, ["lo", "LO", "lng", "LNG", "lon", "LON", "x"]);
+      const coord = parseCoord(latRaw, lngRaw);
+
+      const id = getTagAny(block, ["stcode", "STCODE", "crid", "id"]) || `dc_${idx}_${name}`;
 
       list.push({
-        id: getTag(block, "stcode") || `dc_${idx}`,
-        name: getTag(block, "crname") || "-",
-        type: getTag(block, "crtypename") || "어린이집",
+        id,
+        name: name || "-",
+        type: type || "어린이집",
         status: status || "정상",
-        addr: getTag(block, "craddr") || "",
-        telno: getTag(block, "crtelno") || "",
-        vehicle: getTag(block, "crcargbname") || "",
+        addr,
+        telno,
+        vehicle,
         capacity: cap,
         current: cur,
         c3,
@@ -111,10 +161,19 @@ module.exports = async function handler(req, res) {
         cm5,
         infantSum,
         preschoolSum,
-        lat: hasCoord ? latVal : null,
-        lng: hasCoord ? lngVal : null,
+        lat: coord.lat,
+        lng: coord.lng,
       });
     });
+
+    if (!list.length) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).json({
+        ok: false,
+        resultMsg: "유효한 어린이집 목록이 없습니다.",
+        list: [],
+      });
+    }
 
     list.sort((a, b) => b.preschoolSum - a.preschoolSum || b.current - a.current);
 
