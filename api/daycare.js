@@ -66,13 +66,13 @@ function parseCoord(latRaw, lngRaw) {
   return { lat: null, lng: null };
 }
 
-// 첫 번째 안내 행(crname="04", craddr="08" 등 순번만 있는 메타 행) 제외
 function isSchemaMetaItem(name, stcode, craddr) {
   const nTrim = String(name || "").trim();
   const sTrim = String(stcode || "").trim();
   const aTrim = String(craddr || "").trim();
-  if (/^[0-9]{1,3}$/.test(nTrim) && sTrim === "03" && aTrim === "08") return true;
-  if (/^[0-9]{1,2}$/.test(nTrim) && !/[가-힣a-zA-Z]/.test(nTrim)) return true;
+  if (/^[0-9]{1,3}$/.test(nTrim)) return true;
+  if (sTrim === "03" && aTrim === "08") return true;
+  if (!/[가-힣a-zA-Z]/.test(nTrim)) return true;
   return false;
 }
 
@@ -110,15 +110,8 @@ module.exports = async function handler(req, res) {
     }
 
     const items = extractItems(raw);
-    if (!items.length) {
-      const errMsg =
-        getTagAny(raw, ["resultMsg", "errMsg", "message", "msg"]) ||
-        "어린이집 XML <item> 항목이 없습니다.";
-      res.setHeader("Cache-Control", "no-store");
-      return res.status(200).json({ ok: false, resultMsg: errMsg, list: [] });
-    }
-
     const list = [];
+
     items.forEach((block, idx) => {
       const stcode = getTagAny(block, ["stcode", "STCODE"]);
       const name = getTagAny(block, ["crname", "CRNAME"]);
@@ -178,7 +171,7 @@ module.exports = async function handler(req, res) {
       res.setHeader("Cache-Control", "no-store");
       return res.status(200).json({
         ok: false,
-        resultMsg: "실제 어린이집 데이터를 찾지 못했습니다. (안내 행 외 항목 없음)",
+        resultMsg: "어린이집정보공개포털에서 실제 시설 목록 대신 안내 행만 반환되었습니다. Open API 문서의 요청 파라미터를 확인해 주세요.",
         list: [],
       });
     }
