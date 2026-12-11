@@ -34,25 +34,21 @@ function getTagAny(block, tagNames) {
     const re = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i");
     const m = block.match(re);
     if (m && m[1] !== undefined) {
-      const val = m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
+      const val = m[1].replace(/<!\[CDATA\[([\s\\S]*?)\]\]>/g, "$1").trim();
       if (val !== "") return val;
     }
   }
   return "";
 }
 
-function extractBlocks(xml) {
-  const candidates = ["item", "row", "childcare", "crinfo", "info"];
-  for (const tag of candidates) {
-    const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "gi");
-    const matches = [];
-    let match;
-    while ((match = re.exec(xml)) !== null) {
-      matches.push(match[1]);
-    }
-    if (matches.length > 0) return matches;
+function extractItems(xml) {
+  const matches = [];
+  const re = /<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi;
+  let m;
+  while ((m = re.exec(xml)) !== null) {
+    matches.push(m[1]);
   }
-  return [];
+  return matches;
 }
 
 function toInt(v) {
@@ -68,6 +64,16 @@ function parseCoord(latRaw, lngRaw) {
     return { lat, lng };
   }
   return { lat: null, lng: null };
+}
+
+// 첫 번째 안내 행(crname="04", craddr="08" 등 순번만 있는 메타 행) 제외
+function isSchemaMetaItem(name, stcode, craddr) {
+  const nTrim = String(name || "").trim();
+  const sTrim = String(stcode || "").trim();
+  const aTrim = String(craddr || "").trim();
+  if (/^[0-9]{1,3}$/.test(nTrim) && sTrim === "03" && aTrim === "08") return true;
+  if (/^[0-9]{1,2}$/.test(nTrim) && !/[가-힣a-zA-Z]/.test(nTrim)) return true;
+  return false;
 }
 
 module.exports = async function handler(req, res) {
@@ -103,58 +109,60 @@ module.exports = async function handler(req, res) {
       return res.status(200).json({ ok: false, resultMsg: "어린이집 API 빈 응답", list: [] });
     }
 
-    const blocks = extractBlocks(raw);
-    if (!blocks.length) {
+    const items = extractItems(raw);
+    if (!items.length) {
       const errMsg =
         getTagAny(raw, ["resultMsg", "errMsg", "message", "msg"]) ||
-        "어린이집 목록 태그를 찾지 못했습니다. 인증키 또는 지역코드를 확인해 주세요.";
+        "어린이집 XML <item> 항목이 없습니다.";
       res.setHeader("Cache-Control", "no-store");
       return res.status(200).json({ ok: false, resultMsg: errMsg, list: [] });
     }
 
     const list = [];
-    blocks.forEach((block, idx) => {
-      const name = getTagAny(block, ["crname", "CRNAME", "stname", "facilityName"]);
-      const addr = getTagAny(block, ["craddr", "CRADDR", "addr", "rdnmadr"]);
-      if (!name && !addr) return;
+    items.forEach((block, idx) => {
+      const stcode = getTagAny(block, ["stcode", "STCODE"]);
+      const name = getTagAny(block, ["crname", "CRNAME"]);
+      const addr = getTagAny(block, ["craddr", "CRADDR"]);
 
-      const status = getTagAny(block, ["crstatusname", "CRSTATUSNAME", "status"]);
+      if (!name || isSchemaMetaItem(name, stcode, addr)) return;
+
+      const status = getTagAny(block, ["crstatusname", "CRSTATUSNAME"]);
       if (status === "폐지") return;
 
-      const type = getTagAny(block, ["crtypename", "CRTYPENAME", "typename", "crtype"]);
-      const telno = getTagAny(block, ["crtelno", "CRTELNO", "telno"]);
-      const vehicle = getTagAny(block, ["crcargbname", "CRCARGBNAME", "vehicle"]);
+      const type = getTagAny(block, ["crtypename", "CRTYPENAME"]) || "어린이집";
+      const telno = getTagAny(block, ["crtelno", "CRTELNO"]);
+      const vehicle = getTagAny(block, ["crcargbname", "CRCARGBNAME"]);
 
-      const cap = toInt(getTagAny(block, ["crcapat", "CRCAPAT", "capacity"]));
-      const cur = toInt(getTagAny(block, ["crchcnt", "CRCHCNT", "current"]));
+      const cap = toInt(getTagAny(block, ["crcapat", "CRCAPAT"]));
+      const curRaw = toInt(getTagAny(block, ["crchcnt", "CRCHCNT"]));
 
-      const c0 = toInt(getTagAny(block, ["child_cnt_00", "CHILD_CNT_00"]));
-      const c1 = toInt(getTagAny(block, ["child_cnt_01", "CHILD_CNT_01"]));
-      const c2 = toInt(getTagAny(block, ["child_cnt_02", "CHILD_CNT_02"]));
-      const c3 = toInt(getTagAny(block, ["child_cnt_03", "CHILD_CNT_03"]));
-      const c4 = toInt(getTagAny(block, ["child_cnt_04", "CHILD_CNT_04"]));
-      const c5 = toInt(getTagAny(block, ["child_cnt_05", "CHILD_CNT_05"]));
-      const cm5 = toInt(getTagAny(block, ["child_cnt_m5", "CHILD_CNT_M5"]));
+      const c0 = toInt(getTagAny(block, ["CHILD_CNT_00", "child_cnt_00"]));
+      const c1 = toInt(getTagAny(block, ["CHILD_CNT_01", "child_cnt_01"]));
+      const c2 = toInt(getTagAny(block, ["CHILD_CNT_02", "child_cnt_02"]));
+      const c3 = toInt(getTagAny(block, ["CHILD_CNT_03", "child_cnt_03"]));
+      const c4 = toInt(getTagAny(block, ["CHILD_CNT_04", "child_cnt_04"]));
+      const c5 = toInt(getTagAny(block, ["CHILD_CNT_05", "child_cnt_05"]));
+      const cm5 = toInt(getTagAny(block, ["CHILD_CNT_M5", "child_cnt_m5"]));
+      const childTot = toInt(getTagAny(block, ["CHILD_CNT_TOT", "child_cnt_tot"]));
 
       const infantSum = c0 + c1 + c2;
       const preschoolSum = c3 + c4 + c5 + cm5;
+      const current = curRaw > 0 ? curRaw : (childTot > 0 ? childTot : infantSum + preschoolSum);
 
-      const latRaw = getTagAny(block, ["la", "LA", "lat", "LAT", "y"]);
-      const lngRaw = getTagAny(block, ["lo", "LO", "lng", "LNG", "lon", "LON", "x"]);
+      const latRaw = getTagAny(block, ["la", "LA"]);
+      const lngRaw = getTagAny(block, ["lo", "LO"]);
       const coord = parseCoord(latRaw, lngRaw);
 
-      const id = getTagAny(block, ["stcode", "STCODE", "crid", "id"]) || `dc_${idx}_${name}`;
-
       list.push({
-        id,
-        name: name || "-",
-        type: type || "어린이집",
+        id: stcode || `dc_${idx}_${name}`,
+        name,
+        type,
         status: status || "정상",
         addr,
         telno,
         vehicle,
         capacity: cap,
-        current: cur,
+        current,
         c3,
         c4,
         c5,
@@ -170,7 +178,7 @@ module.exports = async function handler(req, res) {
       res.setHeader("Cache-Control", "no-store");
       return res.status(200).json({
         ok: false,
-        resultMsg: "유효한 어린이집 목록이 없습니다.",
+        resultMsg: "실제 어린이집 데이터를 찾지 못했습니다. (안내 행 외 항목 없음)",
         list: [],
       });
     }
