@@ -1,15 +1,13 @@
 const http = require("http");
-const https = require("https");
 
-function fetchText(targetUrl) {
-  const lib = targetUrl.startsWith("https") ? https : http;
+function fetchXml(targetUrl) {
   return new Promise((resolve, reject) => {
-    const req = lib.get(
+    const req = http.get(
       targetUrl,
       {
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          "Accept": "application/xml, text/xml, application/json, */*",
+          "Accept": "application/xml, text/xml, */*",
         },
         timeout: 12000,
       },
@@ -29,31 +27,15 @@ function fetchText(targetUrl) {
   });
 }
 
-function getTagAny(block, tagNames) {
-  for (const tag of tagNames) {
-    const re = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i");
-    const m = block.match(re);
-    if (m && m[1] !== undefined) {
-      const val = m[1].replace(/<!\[CDATA\[([\s\\S]*?)\]\]>/g, "$1").trim();
-      if (val !== "") return val;
-    }
-  }
-  return "";
-}
-
-function extractItems(xml) {
-  const matches = [];
-  const re = /<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi;
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    matches.push(m[1]);
-  }
-  return matches;
+function getTag(block, tagName) {
+  const re = new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "i");
+  const m = block.match(re);
+  if (!m || m[1] === undefined) return "";
+  return m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
 }
 
 function toInt(v) {
-  const clean = String(v || "0").replace(/[^0-9-]/g, "");
-  const n = parseInt(clean, 10);
+  const n = parseInt(String(v || "0").replace(/[^0-9-]/g, ""), 10);
   return isNaN(n) ? 0 : Math.max(0, n);
 }
 
@@ -66,13 +48,12 @@ function parseCoord(latRaw, lngRaw) {
   return { lat: null, lng: null };
 }
 
-function isSchemaMetaItem(name, stcode, craddr) {
-  const nTrim = String(name || "").trim();
-  const sTrim = String(stcode || "").trim();
-  const aTrim = String(craddr || "").trim();
-  if (/^[0-9]{1,3}$/.test(nTrim)) return true;
-  if (sTrim === "03" && aTrim === "08") return true;
-  if (!/[가-힣a-zA-Z]/.test(nTrim)) return true;
+function isGuideItem(stcode, crname, craddr) {
+  const n = String(crname || "").trim();
+  const s = String(stcode || "").trim();
+  const a = String(craddr || "").trim();
+  if (/^[0-9]{1,3}$/.test(n) && (s === "03" || a === "08")) return true;
+  if (/^[0-9]{1,2}$/.test(n) && !/[가-힣a-zA-Z]/.test(n)) return true;
   return false;
 }
 
@@ -88,6 +69,7 @@ module.exports = async function handler(req, res) {
   const query = req.query || {};
   const key = String(query.key || process.env.DAYCARE_API_KEY || "").trim();
   const arcode = String(query.arcode || query.sggCode || "").trim();
+  const stcodeParam = String(query.stcode || "").trim();
 
   if (!key || !arcode) {
     res.setHeader("Cache-Control", "no-store");
@@ -98,53 +80,49 @@ module.exports = async function handler(req, res) {
     });
   }
 
-  const targetUrl = `http://api.childcare.go.kr/mediate/rest/cpmsapi030/cpmsapi030/request?key=${encodeURIComponent(key)}&arcode=${encodeURIComponent(arcode)}`;
+  const targetUrl = `http://api.childcare.go.kr/mediate/rest/cpmsapi030/cpmsapi030/request?key=${encodeURIComponent(key)}&arcode=${encodeURIComponent(arcode)}&stcode=${encodeURIComponent(stcodeParam)}`;
 
   try {
-    const result = await fetchText(targetUrl);
-    const raw = (result.body || "").replace(/^\uFEFF/, "").trim();
+    const result = await fetchXml(targetUrl);
+    const xml = (result.body || "").replace(/^\uFEFF/, "").trim();
 
-    if (!raw) {
-      res.setHeader("Cache-Control", "no-store");
-      return res.status(200).json({ ok: false, resultMsg: "어린이집 API 빈 응답", list: [] });
+    const items = [];
+    const re = /<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi;
+    let m;
+    while ((m = re.exec(xml)) !== null) {
+      items.push(m[1]);
     }
 
-    const items = extractItems(raw);
     const list = [];
-
     items.forEach((block, idx) => {
-      const stcode = getTagAny(block, ["stcode", "STCODE"]);
-      const name = getTagAny(block, ["crname", "CRNAME"]);
-      const addr = getTagAny(block, ["craddr", "CRADDR"]);
+      const stcode = getTag(block, "stcode");
+      const name = getTag(block, "crname");
+      const addr = getTag(block, "craddr");
+      if (!name || isGuideItem(stcode, name, addr)) return;
 
-      if (!name || isSchemaMetaItem(name, stcode, addr)) return;
-
-      const status = getTagAny(block, ["crstatusname", "CRSTATUSNAME"]);
+      const status = getTag(block, "crstatusname");
       if (status === "폐지") return;
 
-      const type = getTagAny(block, ["crtypename", "CRTYPENAME"]) || "어린이집";
-      const telno = getTagAny(block, ["crtelno", "CRTELNO"]);
-      const vehicle = getTagAny(block, ["crcargbname", "CRCARGBNAME"]);
+      const type = getTag(block, "crtypename") || "어린이집";
+      const telno = getTag(block, "crtelno");
+      const vehicle = getTag(block, "crcargbname");
+      const cap = toInt(getTag(block, "crcapat"));
+      const curRaw = toInt(getTag(block, "crchcnt"));
 
-      const cap = toInt(getTagAny(block, ["crcapat", "CRCAPAT"]));
-      const curRaw = toInt(getTagAny(block, ["crchcnt", "CRCHCNT"]));
-
-      const c0 = toInt(getTagAny(block, ["CHILD_CNT_00", "child_cnt_00"]));
-      const c1 = toInt(getTagAny(block, ["CHILD_CNT_01", "child_cnt_01"]));
-      const c2 = toInt(getTagAny(block, ["CHILD_CNT_02", "child_cnt_02"]));
-      const c3 = toInt(getTagAny(block, ["CHILD_CNT_03", "child_cnt_03"]));
-      const c4 = toInt(getTagAny(block, ["CHILD_CNT_04", "child_cnt_04"]));
-      const c5 = toInt(getTagAny(block, ["CHILD_CNT_05", "child_cnt_05"]));
-      const cm5 = toInt(getTagAny(block, ["CHILD_CNT_M5", "child_cnt_m5"]));
-      const childTot = toInt(getTagAny(block, ["CHILD_CNT_TOT", "child_cnt_tot"]));
+      const c0 = toInt(getTag(block, "child_cnt_00"));
+      const c1 = toInt(getTag(block, "child_cnt_01"));
+      const c2 = toInt(getTag(block, "child_cnt_02"));
+      const c3 = toInt(getTag(block, "child_cnt_03"));
+      const c4 = toInt(getTag(block, "child_cnt_04"));
+      const c5 = toInt(getTag(block, "child_cnt_05"));
+      const cm5 = toInt(getTag(block, "child_cnt_m5"));
+      const childTot = toInt(getTag(block, "child_cnt_tot"));
 
       const infantSum = c0 + c1 + c2;
       const preschoolSum = c3 + c4 + c5 + cm5;
       const current = curRaw > 0 ? curRaw : (childTot > 0 ? childTot : infantSum + preschoolSum);
 
-      const latRaw = getTagAny(block, ["la", "LA"]);
-      const lngRaw = getTagAny(block, ["lo", "LO"]);
-      const coord = parseCoord(latRaw, lngRaw);
+      const coord = parseCoord(getTag(block, "la"), getTag(block, "lo"));
 
       list.push({
         id: stcode || `dc_${idx}_${name}`,
@@ -171,7 +149,7 @@ module.exports = async function handler(req, res) {
       res.setHeader("Cache-Control", "no-store");
       return res.status(200).json({
         ok: false,
-        resultMsg: "어린이집정보공개포털에서 실제 시설 목록 대신 안내 행만 반환되었습니다. Open API 문서의 요청 파라미터를 확인해 주세요.",
+        resultMsg: "어린이집 실데이터 <item>이 반환되지 않았습니다. 포털 승인 상태 및 인증키를 확인해 주세요.",
         list: [],
       });
     }
